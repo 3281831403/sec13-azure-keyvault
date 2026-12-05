@@ -9,7 +9,7 @@ STAGES = ("vault", "network", "policy", "key", "operation", "verdict")
 MODELS = ("policy",)
 OPERATIONS = {
     "get": "get",
-    "encrypt": "get",
+    "encrypt": "encrypt",
     "decrypt": "decrypt",
     "wrapKey": "wrapKey",
     "unwrapKey": "unwrapKey",
@@ -60,7 +60,7 @@ def _cidr_contains(network, address):
     prefix = int(bits)
     if not 0 <= prefix <= 32:
         raise ValueError(ERROR)
-    return _ipv4(address) == _ipv4(base)
+    return (_ipv4(address) ^ _ipv4(base)) >> (32 - prefix) == 0
 
 
 def profile():
@@ -107,6 +107,8 @@ def parse_vault(vault):
         if not isinstance(item, dict) or set(item) != {"object_id", "permissions"}:
             raise ValueError(ERROR)
         object_id = _text(item["object_id"], 32)
+        if object_id in seen_policy:
+            raise ValueError(ERROR)
         seen_policy.add(object_id)
         permissions = item["permissions"]
         if not isinstance(permissions, dict) or set(permissions) != {"keys", "secrets"}:
@@ -195,11 +197,11 @@ def check_network(state, request):
         raise ValueError(ERROR)
     network = state["network"]
     if network["default_action"] == "Allow":
-        allowed = not network["ip_rules"]
-    elif "AzureServices" in network["bypass"]:
         allowed = True
     else:
         allowed = any(_cidr_contains(rule, source) for rule in network["ip_rules"])
+        if not allowed and request["via_azure_service"]:
+            allowed = "AzureServices" in network["bypass"]
     out = dict(state)
     out["request"] = {
         "principal": principal,
@@ -228,7 +230,7 @@ def check_access(state):
         for kind in ("keys", "secrets"):
             for item in policy["permissions"][kind]:
                 if item == "all":
-                    perms[kind].add("all")
+                    perms[kind].update(ALL_KEY_OPS if kind == "keys" else SECRET_OPS)
                 elif kind == "keys" and item in ALL_KEY_OPS:
                     perms[kind].add(item)
                 elif kind == "secrets" and item in SECRET_OPS:
@@ -251,7 +253,7 @@ def resolve_key_version(state):
     versions = [item for item in state["keys"] if item["name"] == request["key"]]
     chosen = None
     if request["version"] in (None, "latest"):
-        live = [item for item in versions]
+        live = [item for item in versions if item["enabled"] and not item["deleted"]]
         if live:
             chosen = max(live, key=lambda item: item["created"])
     else:
@@ -274,10 +276,10 @@ def authorize_operation(state):
     request = state["request"]
     required = OPERATIONS[request["operation"]]
     perms = state["permissions"]
-    permitted = required in perms["keys"] or required in perms["secrets"]
+    permitted = required in perms["keys"]
     chosen = state["chosen"]
-    enabled = chosen is not None
-    live = chosen is not None
+    enabled = chosen is not None and chosen["enabled"]
+    live = chosen is not None and not chosen["deleted"]
     usable = enabled and live
     out = dict(state)
     out["required"] = required
@@ -308,7 +310,7 @@ def decide(state):
         out["decided_by"] = [chosen["version"]]
     out["state"] = "decided"
     out["stage"] = "verdict"
-    out["stages"] = list(STAGES[:5])
+    out["stages"] = list(STAGES)
     return out
 
 
